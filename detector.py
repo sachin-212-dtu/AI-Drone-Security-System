@@ -6,10 +6,18 @@ from typing import List
 from pydantic import BaseModel, Field
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-from config import MODEL_NAME, GOOGLE_API_KEY, MAX_TOKENS,API_REQUEST_DELAY,API_MAX_RETRIES,API_RETRY_DELAY
+from config import (
+    MODEL_NAME,
+    GOOGLE_API_KEY,
+    MAX_TOKENS,
+    API_REQUEST_DELAY,
+    API_MAX_RETRIES,
+    API_RETRY_DELAY
+)
+
 from llm_provider import invoke_claude, should_fallback
 
-# Schema for detected objects
+
 class DetectedObject(BaseModel):
 
     object_type: str = Field(
@@ -33,7 +41,6 @@ class DetectedObject(BaseModel):
     )
 
 
-# Schema for complete frame analysis
 class FrameAnalysis(BaseModel):
 
     objects: List[DetectedObject] = Field(
@@ -44,6 +51,25 @@ class FrameAnalysis(BaseModel):
         default_factory=list,
         description="Explicitly observed hazards such as fire or smoke"
     )
+
+
+def safe_error(error):
+
+    message = str(error)
+
+    if GOOGLE_API_KEY:
+        message = message.replace(
+            GOOGLE_API_KEY, "[REDACTED]"
+        )
+
+    message = re.sub(
+        r"AIza[\w-]+",
+        "[REDACTED]",
+        message
+    )
+
+    return message[:1000]
+
 
 def invoke_with_retry(detector, prompt):
 
@@ -57,23 +83,12 @@ def invoke_with_retry(detector, prompt):
 
         except Exception as error:
 
-            message = str(error)
-
-            # Hide API key if present in error details
-            if GOOGLE_API_KEY:
-                message = message.replace(
-                    GOOGLE_API_KEY, "[REDACTED]"
-                )
-
-            message = re.sub(
-                r"AIza[\w-]+",
-                "[REDACTED]",
-                message
-            )
+            message = safe_error(error)
 
             print(
-                f"Attempt {attempt + 1} failed:",
-                message[:500]
+                f"Attempt {attempt + 1} failed: "
+                f"{type(error).__name__}: {message}",
+                flush=True
             )
 
             temporary_error = any(
@@ -100,13 +115,29 @@ def invoke_with_retry(detector, prompt):
 
             wait_time = API_RETRY_DELAY * (2 ** attempt)
 
-            print(f"Retrying after {wait_time} seconds...")
+            print(
+                f"Retrying after {wait_time} seconds...",
+                flush=True
+            )
 
             time.sleep(wait_time)
-# Initialize Gemini only when needed
+
 
 @lru_cache(maxsize=1)
 def get_detector():
+
+    print(
+        f"Gemini API key available: {bool(GOOGLE_API_KEY)}",
+        flush=True
+    )
+
+    print(
+        f"Initializing Gemini model: {MODEL_NAME}",
+        flush=True
+    )
+
+    if not GOOGLE_API_KEY:
+        raise ValueError("GOOGLE_API_KEY is missing")
 
     llm = ChatGoogleGenerativeAI(
         model=MODEL_NAME,
@@ -119,7 +150,6 @@ def get_detector():
     return llm.with_structured_output(FrameAnalysis)
 
 
-# Cache previously analysed descriptions
 @lru_cache(maxsize=256)
 def analyse_description(description):
 
@@ -145,12 +175,20 @@ def analyse_description(description):
     {description}
     """
 
-    detector = get_detector()
-
     try:
+
+        detector = get_detector()
+
         result = invoke_with_retry(detector, prompt)
 
     except Exception as error:
+
+        print(
+            f"Gemini error: {type(error).__name__}: "
+            f"{safe_error(error)}",
+            flush=True
+        )
+
         if not should_fallback(error):
             raise
 
@@ -168,6 +206,7 @@ def analyse_description(description):
 def analyse_frame(frame):
 
     try:
+
         analysis = FrameAnalysis.model_validate_json(
             analyse_description(frame["description"])
         )
@@ -180,7 +219,11 @@ def analyse_frame(frame):
 
     except Exception as error:
 
-        print("Detection error:", type(error).__name__)
+        print(
+            f"Detection error: {type(error).__name__}: "
+            f"{safe_error(error)}",
+            flush=True
+        )
 
         return {
             **frame,
@@ -190,7 +233,6 @@ def analyse_frame(frame):
         }
 
 
-# Test the detector
 if __name__ == "__main__":
 
     import json
